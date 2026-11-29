@@ -5294,6 +5294,50 @@ def verify_tinygrad_models_alignment(root: Path) -> None:
     raise RuntimeError("verify_tinygrad_models 失败（不会提交/推送）：\n  - " + "\n  - ".join(errors))
 
 
+_PY312_GENERIC_RE = re.compile(r"(?m)^[ \t]*(?:async[ \t]+def|def|class)[ \t]+\w+\[")
+
+
+def _compile_tree_syntax(root: Path, rel: str) -> str | None:
+  """
+  语法兜底。本机/CI 若仍是 Python 3.11，无法解析上游 3.12 泛型
+  （如 ``class ListItem[A: ItemAction | None]``）。那是上游源码，不是补丁写坏的，只警告。
+  3.12+ 仍按整目录 compileall，真正的语法错误继续拦住推送。
+  """
+  d = root / rel
+  if not d.is_dir():
+    return None
+  if sys.version_info >= (3, 12):
+    if not compileall.compile_dir(str(d), quiet=1):
+      return f"{rel}/: compileall 失败"
+    return None
+  skipped: list[str] = []
+  real: list[str] = []
+  for p in d.rglob("*.py"):
+    try:
+      py_compile.compile(str(p), doraise=True)
+    except py_compile.PyCompileError as e:
+      try:
+        src = p.read_text(encoding="utf-8", errors="replace")
+      except OSError:
+        src = ""
+      rel_py = str(p.relative_to(root)).replace("\\", "/")
+      if "invalid syntax" in str(e) and _PY312_GENERIC_RE.search(src):
+        skipped.append(rel_py)
+        continue
+      real.append(f"{rel_py}: {e}")
+  if skipped:
+    log(
+      "warn",
+      "本机 Python "
+      f"{sys.version_info.major}.{sys.version_info.minor} 无法解析上游 3.12 泛型语法，已跳过 "
+      + ", ".join(skipped)
+      + "（车上是 3.12，不是国内化补丁错误）",
+    )
+  if real:
+    return f"{rel}/: compileall 失败: " + "; ".join(real)
+  return None
+
+
 def verify_patches(root: Path) -> None:
   """
   补丁后的门禁校验：失败则阻止提交/推送，避免半成品国内化进入 Gitee。
@@ -5718,10 +5762,9 @@ def verify_patches(root: Path) -> None:
         errors.append(f"{rel}: py_compile 失败: {e}")
 
   for sub in ("openpilot/system", "system"):
-    d = root / sub
-    if d.is_dir():
-      if not compileall.compile_dir(str(d), quiet=1):
-        errors.append(f"{sub}/: compileall 失败")
+    err = _compile_tree_syntax(root, sub)
+    if err:
+      errors.append(err)
 
   errors.extend(collect_tinygrad_models_verify_errors(root))
 
