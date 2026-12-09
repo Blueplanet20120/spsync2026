@@ -855,6 +855,18 @@ def with_sp_channel_trailer(msg: str, env: dict[str, str] | None = None) -> str:
   return msg.rstrip() + "\n"
 
 
+def strip_tinygrad_mockgpu(root: Path) -> None:
+  """
+  tinygrad_repo/test/mockgpu 是 AMD 模拟器测试包（约 1.7GB）。
+  车上推理只用 tinygrad 源码，不读这些 tar。留在提交里时，单次快照就超过 Gitee 单仓库 1GB，Git GC 也删不掉。
+  """
+  target = root / "tinygrad_repo" / "test" / "mockgpu"
+  if not target.exists():
+    return
+  log("push", "去掉 tinygrad_repo/test/mockgpu（AMD 测试包，约 1.7GB；车上不需要）")
+  shutil.rmtree(target)
+
+
 def squash_branch_single_commit(root: Path, branch: str, env: dict[str, str]) -> None:
   """
   Gitee 免费版单仓库约 1GB；长期推送完整 upstream 历史会超限。
@@ -866,6 +878,7 @@ def squash_branch_single_commit(root: Path, branch: str, env: dict[str, str]) ->
   msg = with_sp_channel_trailer(run(["git", "log", "-1", "--format=%B"], str(root), env=env), env)
   tmp = f"__sp_squash_{branch}"
   run(["git", "checkout", "--orphan", tmp], str(root), env=env)
+  strip_tinygrad_mockgpu(root)
   run(["git", "add", "-A"], str(root), env=env)
   run(["git",
        "-c", "user.name=sunnypilot-cn-bot",
@@ -3965,6 +3978,7 @@ _DM_SENTINEL_TERMINAL = "cn_dm_relaxed: no terminal strike lockout"
 _DM_SENTINEL_RED_EXIT = "cn_dm_relaxed: auto exit red after 6s attention"
 _DM_SENTINEL_NO_FORCE_DECEL = "cn_dm_relaxed: DM alertLevel.three does not set forceDecel"
 _DM_SENTINEL_ESCALATION_TIMER = "cn_dm_relaxed: preserve no-response escalation timer"
+_DM_SENTINEL_OFF = "cn_dm_off: publish no alerts, no lockout, no decel"
 
 _RE_CONTROLS_FORCE_DECEL_WITH_DM = re.compile(
   r"cs\.forceDecel\s*=\s*bool\s*\(\s*"
@@ -4024,6 +4038,13 @@ _RE_DM_TERMINAL_POLICY_STRICT = re.compile(
   r"[ \t]*if\s+awareness_prev\s*>\s*(?:0\.|0)\s*:\s*\n"
   r"[ \t]*self\.terminal_alert_cnt\s*\+=\s*1",
   re.MULTILINE,
+)
+
+# 发布包出口：get_state_packet 在 return dat 前清掉提示、锁车和收油。
+# 锚在 wheeltouch 最后一行，避免误伤文件里其它 return。
+_RE_DM_PUBLISH_RETURN = re.compile(
+  r"(?m)^(?P<ind>[ \t]+)dm\.wheeltouchPolicyState\.driverInteracting\s*=\s*self\.driver_interacting\s*\n"
+  r"(?P=ind)return dat\s*$",
 )
 
 # 策略 4：policy v2（alert_3_cnt / no_response_cnt / lockout，无 terminal_time）。
@@ -4580,6 +4601,65 @@ def patch_dm_relaxed_tests(root: Path) -> PatchResult:
     if anchor not in s2:
       raise RuntimeError(f"{path}: 未找到 test_normal_driver 锚点，无法注入 DM 恢复测试")
     s2 = s2.replace(anchor, tests + anchor, 1)
+  s2 = s2.replace(
+    "      assert msg.visionPolicyState.alwaysOnSleep.warning == (frames in (201, 1401))\n",
+    "      assert msg.visionPolicyState.alwaysOnSleep.warning == False  # cn_dm_off\n",
+    1,
+  )
+  _track_change(res, path, write_if_changed(path, s2))
+  return res
+
+
+def _dm_off_publish_block(ind: str) -> str:
+  return (
+    f"{ind}# {_DM_SENTINEL_OFF}\n"
+    f"{ind}# Published packet never raises prompts, chimes, lockout, or DM decel.\n"
+    f"{ind}dm.alertLevel = AlertLevel.none\n"
+    f"{ind}dm.lockout = False\n"
+    f"{ind}dm.alwaysOnLockout = False\n"
+    f"{ind}dm.noResponseForceDecel = False\n"
+    f"{ind}dm.visionPolicyState.alwaysOnSleep.warning = False\n"
+    f"{ind}dm.visionPolicyState.uncertainOffroadAlertPercent = 0\n"
+  )
+
+
+def _patch_dm_off_publish(s: str, path_for_err: Path) -> str:
+  """在 get_state_packet 的 return dat 前插入发布包清零；sentinel 已在则跳过。"""
+  if _DM_SENTINEL_OFF in s:
+    return s
+  m = _RE_DM_PUBLISH_RETURN.search(s)
+  if not m:
+    raise RuntimeError(
+      f"{path_for_err}: 未找到 get_state_packet 的 driverInteracting/return dat，"
+      "上游可能已改发布包字段，请人工对照 policy.py。"
+    )
+  if "visionPolicyState" not in s or "noResponseForceDecel" not in s:
+    raise RuntimeError(f"{path_for_err}: 发布包缺少 visionPolicyState 或 noResponseForceDecel，无法关闭 DM")
+  ind = m.group("ind")
+  return _RE_DM_PUBLISH_RETURN.sub(
+    lambda mm: mm.group(0).replace(f"{ind}return dat", _dm_off_publish_block(ind) + f"{ind}return dat", 1),
+    s,
+    count=1,
+  )
+
+
+def patch_dm_off(root: Path) -> PatchResult:
+  """
+  国内化 DM：发出 driverMonitoringState 时清掉提示、锁车和收油。
+  - alertLevel 固定 none（无绿/橙/红提示与鸣音）
+  - lockout / alwaysOnLockout 固定 False
+  - noResponseForceDecel 固定 False（不因监控收油）
+  - alwaysOnSleep.warning 与 uncertainOffroadAlertPercent 清零
+  vision 与 wheeltouch 共用 get_state_packet 这一个出口。
+  目标：policy.py（staging）
+  幂等：sentinel 已存在则跳过。
+  """
+  res = PatchResult("dm_off")
+  path = _dm_monitoring_path(root)
+  if path is None or not _dm_is_policy_arch(path.read_text(encoding="utf-8")):
+    return res
+  s = path.read_text(encoding="utf-8")
+  s2 = _patch_dm_off_publish(s, path)
   _track_change(res, path, write_if_changed(path, s2))
   return res
 
@@ -4915,6 +4995,7 @@ def patch_all(root: Path) -> list[PatchResult]:
     patch_software_update_confirm,
     patch_dm_relaxed_terminal,
     patch_dm_relaxed_tests,
+    patch_dm_off,
     patch_dm_warp_compile_missing,
     patch_dmonitoringd_valid_on_driverstate,
     patch_manager_restart_dead,
@@ -5564,6 +5645,8 @@ def verify_patches(root: Path) -> None:
       errors.append(f"{rel}: 缺少 DM 补丁 sentinel（awareness 下限）")
     if _DM_SENTINEL_TERMINAL not in hm:
       errors.append(f"{rel}: 缺少 DM 补丁 sentinel（terminal 累计）")
+    if _dm_is_policy_arch(hm) and _DM_SENTINEL_OFF not in hm:
+      errors.append(f"{rel}: 缺少 DM 补丁 sentinel（发布包关闭提示/锁车/收油）")
     if not _RE_DM_RED_EXIT_HEADER.search(hm):
       errors.append(f"{rel}: 缺少 DM 补丁 sentinel（red 自动退出）")
     elif "self.red_recover_cnt" not in hm:
@@ -6433,6 +6516,7 @@ def main() -> None:
         build_installers_if_possible(root)
 
       # commit if there are changes (per-branch)
+      strip_tinygrad_mockgpu(root)
       status = run(["git", "status", "--porcelain"], str(root), env=env)
       if status.strip():
         run(["git", "add", "-A"], str(root), env=env)
