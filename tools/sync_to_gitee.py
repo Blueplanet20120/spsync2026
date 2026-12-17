@@ -2674,6 +2674,9 @@ def _inject_installer_cn_route(s: str, gitee: MainRepoSource, codeup: MainRepoSo
       "                                        git_url.c_str(), migrated_branch.c_str(), TMP_INSTALL_PATH);",
       1,
     )
+  # 上游会改 clone 参数（例如 -c submodule.tinygrad.update=none）。整行对不上时，仍把 GIT_URL 换成运行时地址。
+  if "GIT_URL.c_str()" in s2:
+    s2 = s2.replace("GIT_URL.c_str()", "cn_main_repo_fetch_url().c_str()")
   if "int cachedFetch(const std::string &cache) {\n  cn_prepare_installer_git_env();" not in s2:
     s2 = s2.replace(
       "int cachedFetch(const std::string &cache) {\n",
@@ -4853,7 +4856,7 @@ def verify_patches(root: Path) -> None:
     errors.append("installer.cc: 缺少 cn_main_repo_route_installer 运行时路由")
   elif gitee.https_url not in inst or codeup.ssh_url not in inst:
     errors.append("installer.cc: 缺少 Gitee/Codeup 双地址常量")
-  elif "std::string git_url = cn_main_repo_fetch_url()" not in inst:
+  elif "cn_main_repo_fetch_url()" not in inst[inst.find("int freshClone()"):inst.find("int cachedFetch") if inst.find("int cachedFetch") != -1 else None]:
     errors.append("installer.cc: freshClone 未使用 cn_main_repo_fetch_url 运行时选 URL")
   elif "return cn_is_author_device() ? CN_CODEUP_SSH : CN_GITEE_HTTPS;" not in inst:
     errors.append("installer.cc: 作者设备 fetch 未使用 Codeup SSH（HTTPS 私仓会 401）")
