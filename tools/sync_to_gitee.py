@@ -4856,7 +4856,9 @@ def verify_patches(root: Path) -> None:
     errors.append("installer.cc: 缺少 cn_main_repo_route_installer 运行时路由")
   elif gitee.https_url not in inst or codeup.ssh_url not in inst:
     errors.append("installer.cc: 缺少 Gitee/Codeup 双地址常量")
-  elif "cn_main_repo_fetch_url()" not in inst[inst.find("int freshClone()"):inst.find("int cachedFetch") if inst.find("int cachedFetch") != -1 else None]:
+  elif "cn_main_repo_fetch_url()" not in inst[
+    inst.find("int freshClone() {"):inst.find("int cachedFetch(", inst.find("int freshClone() {"))
+  ]:
     errors.append("installer.cc: freshClone 未使用 cn_main_repo_fetch_url 运行时选 URL")
   elif "return cn_is_author_device() ? CN_CODEUP_SSH : CN_GITEE_HTTPS;" not in inst:
     errors.append("installer.cc: 作者设备 fetch 未使用 Codeup SSH（HTTPS 私仓会 401）")
